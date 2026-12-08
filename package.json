@@ -2,7 +2,7 @@
   "name": "github-permalink",
   "displayName": "GitHub Permalink",
   "description": "Copy GitHub permalink (SHA) or current branch link from editor and Explorer. No authentication required.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "giansdev",
   "repository": {
     "type": "git",
@@ -12,10 +12,6 @@
     "vscode": "^1.85.0"
   },
   "categories": ["Other", "SCM Providers"],
-  "activationEvents": [
-    "onCommand:githubPermalink.copyPermalink",
-    "onCommand:githubPermalink.copyBranchLink"
-  ],
   "main": "./out/extension.js",
   "contributes": {
     "configuration": {
