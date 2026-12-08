@@ -10,9 +10,11 @@ Aparece no menu de contexto do **editor** e do **Explorer**.
 ## Características
 
 - Sem autenticação
-- Sem chamadas de rede
+- Sem chamadas de rede por padrão
 - Usa apenas `git` local
-- Cache de 30s das informações do repositório
+- Sempre usa o commit/branch atual (sem cache)
+- Avisa quando o link pode dar 404 (arquivo não commitado, commit ou branch não enviados) ou quando há alterações locais no arquivo
+- Opcional: `githubPermalink.verifyRemote` confirma no GitHub via `git ls-remote` (usa suas credenciais do git, sem fetch); se a rede falhar, usa os refs locais
 - Suporte a seleção de linhas (range)
 - Funciona com remotes SSH e HTTPS
 

@@ -10,21 +10,26 @@ interface GitInfo {
   repo: string;
   sha: string;
   branch: string;
-  root: string;
+  prefix: string;
 }
 
-const gitCache = new Map<string, { info: GitInfo; ts: number }>();
-const CACHE_TTL = 30_000; // 30 seconds
+const MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown', '.mdown', '.mkd', '.mdx']);
 
-async function runGit(cwd: string, args: string[]): Promise<string> {
+async function runGit(
+  cwd: string,
+  args: string[],
+  options: { input?: string; timeout?: number } = {}
+): Promise<string> {
   try {
-    const { stdout } = await execFileAsync('git', args, {
+    const promise = execFileAsync('git', args, {
       cwd,
-      timeout: 4000,
-      maxBuffer: 512 * 1024,
+      timeout: options.timeout ?? 4000,
+      maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
     });
+    if (options.input !== undefined) promise.child.stdin?.end(options.input);
+    const { stdout } = await promise;
     return stdout.trim();
   } catch {
     return '';
@@ -32,98 +37,154 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
 }
 
 function parseGitHubRemote(url: string): { owner: string; repo: string } | null {
-  if (!url) return null;
-
   // Supports:
   // git@github.com:owner/repo.git
   // https://github.com/owner/repo.git
   // https://user:token@github.com/owner/repo.git
-  // ssh://git@github.com/owner/repo.git
-  const cleaned = url.trim().replace(/\.git$/, '');
+  // ssh://git@github.com[:port]/owner/repo.git
+  const cleaned = url.trim().replace(/\/+$/, '').replace(/\.git$/, '');
 
-  const https = cleaned.match(/https?:\/\/(?:[^@]+@)?github\.com\/([^\/]+)\/([^\/]+)/i);
-  if (https) return { owner: https[1], repo: https[2] };
-
-  const ssh = cleaned.match(/(?:git@|ssh:\/\/git@)github\.com[:\/]([^\/]+)\/([^\/]+)/i);
-  if (ssh) return { owner: ssh[1], repo: ssh[2] };
-
-  return null;
+  const match = cleaned.match(
+    /^(?:https?:\/\/(?:[^@\/]+@)?|ssh:\/\/git@|git@)github\.com(?::\d+)?[:\/]([^\/]+)\/([^\/]+)$/i
+  );
+  return match ? { owner: match[1], repo: match[2] } : null;
 }
 
 async function getGitInfo(filePath: string): Promise<GitInfo | null> {
   const dir = path.dirname(filePath);
-  const cacheKey = dir;
 
-  const cached = gitCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < CACHE_TTL) {
-    return cached.info;
-  }
+  // HEAD is read on every call so the link always reflects the current commit/branch.
+  const [remoteUrl, prefix, sha, branch] = await Promise.all([
+    runGit(dir, ['config', '--get', 'remote.origin.url']),
+    runGit(dir, ['rev-parse', '--show-prefix']),
+    runGit(dir, ['rev-parse', 'HEAD']),
+    runGit(dir, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  ]);
 
-  const root = await runGit(dir, ['rev-parse', '--show-toplevel']);
-  if (!root) return null;
+  if (!/^[0-9a-f]{40,64}$/i.test(sha)) return null;
 
-  const remoteUrl = await runGit(root, ['config', '--get', 'remote.origin.url']);
   const parsed = parseGitHubRemote(remoteUrl);
   if (!parsed) return null;
 
-  const [sha, branch] = await Promise.all([
-    runGit(root, ['rev-parse', 'HEAD']),
-    runGit(root, ['rev-parse', '--abbrev-ref', 'HEAD'])
-  ]);
-
-  if (!sha || sha.length < 7) return null;
-
-  const info: GitInfo = {
-    owner: parsed.owner,
-    repo: parsed.repo,
+  return {
+    ...parsed,
     sha,
     branch: branch && branch !== 'HEAD' ? branch : sha,
-    root
+    prefix
   };
-
-  gitCache.set(cacheKey, { info, ts: Date.now() });
-  return info;
 }
 
-function toPosixRelative(filePath: string, root: string): string {
-  const rel = path.relative(root, filePath);
-  return rel.split(path.sep).join('/');
+// Reflects the state of the last fetch/push: no network access.
+async function checkLocalRefs(dir: string, name: string, git: GitInfo, useSha: boolean): Promise<string | null> {
+  if (useSha) {
+    const pushedRef = await runGit(dir, [
+      'for-each-ref', '--count=1', '--contains', git.sha, '--format=%(refname)', 'refs/remotes/origin'
+    ]);
+    return pushedRef ? null : 'the current commit has not been pushed to origin';
+  }
+
+  const remoteRef = `refs/remotes/origin/${git.branch}`;
+  if (!(await runGit(dir, ['rev-parse', '--verify', '--quiet', remoteRef]))) {
+    return `branch "${git.branch}" has not been pushed to origin`;
+  }
+  if (!(await runGit(dir, ['ls-tree', '--name-only', remoteRef, '--', name]))) {
+    return `the file does not exist on origin/${git.branch} yet`;
+  }
+  return null;
+}
+
+// Asks origin for its current branch tips (no fetch, local refs untouched).
+// Returns undefined when the answer can't be determined, e.g. network failure or tips not fetched locally.
+async function checkRemote(dir: string, name: string, git: GitInfo, useSha: boolean): Promise<string | null | undefined> {
+  const output = await runGit(dir, ['ls-remote', '--heads', 'origin'], { timeout: 8000 });
+  if (!output) return undefined;
+
+  const heads = new Map<string, string>();
+  for (const line of output.split('\n')) {
+    const [sha, ref] = line.split('\t');
+    if (sha && ref?.startsWith('refs/heads/')) heads.set(ref.slice('refs/heads/'.length), sha);
+  }
+
+  if (!useSha) {
+    const tip = heads.get(git.branch);
+    if (!tip) return `branch "${git.branch}" does not exist on origin`;
+    // Tip not fetched locally: the branch exists, but its files can't be inspected.
+    if (!(await runGit(dir, ['rev-parse', '--verify', '--quiet', `${tip}^{commit}`]))) return null;
+    return (await runGit(dir, ['ls-tree', '--name-only', tip, '--', name]))
+      ? null
+      : `the file does not exist on origin/${git.branch}`;
+  }
+
+  const tips = [...new Set(heads.values())];
+  const batch = await runGit(dir, ['cat-file', '--batch-check'], { input: tips.join('\n') + '\n' });
+  const knownTips = batch.split('\n').filter((l) => l && !l.endsWith(' missing')).map((l) => l.split(' ')[0]);
+
+  if (knownTips.length > 0) {
+    // Prints the SHA only if it is not reachable from any known origin tip.
+    const unreachable = await runGit(dir, ['rev-list', '-n', '1', git.sha, '--stdin'], {
+      input: knownTips.map((t) => `^${t}`).join('\n') + '\n'
+    });
+    if (!unreachable) return null;
+  }
+
+  // Tips missing locally might contain the commit: only conclusive when every tip is known.
+  return knownTips.length === tips.length ? 'the current commit is not on any branch of origin' : undefined;
+}
+
+async function findLinkProblem(filePath: string, git: GitInfo, useSha: boolean): Promise<string | null> {
+  const dir = path.dirname(filePath);
+  const name = path.basename(filePath);
+
+  if (useSha && !(await runGit(dir, ['ls-tree', '--name-only', 'HEAD', '--', name]))) {
+    return 'the file is not committed yet';
+  }
+
+  const verifyRemote = vscode.workspace.getConfiguration('githubPermalink').get<boolean>('verifyRemote', false);
+  const remoteProblem = verifyRemote ? await checkRemote(dir, name, git, useSha) : undefined;
+  const problem = remoteProblem !== undefined ? remoteProblem : await checkLocalRefs(dir, name, git, useSha);
+  if (problem) return problem;
+
+  if (await runGit(dir, ['status', '--porcelain', '--', name])) {
+    return 'the file has uncommitted changes, so line numbers may not match';
+  }
+
+  return null;
+}
+
+function encodePath(p: string): string {
+  return p.split('/').map(encodeURIComponent).join('/');
 }
 
 function getLineFragment(editor: vscode.TextEditor | undefined): string {
   if (!editor) return '';
 
   const sel = editor.selection;
-  if (sel.isEmpty) {
-    return `#L${sel.active.line + 1}`;
-  }
-
   const start = sel.start.line + 1;
-  const end = sel.end.line + 1;
+  // A selection ending at column 0 doesn't include that last line (e.g. full-line selections).
+  const endLine = !sel.isEmpty && sel.end.character === 0 && sel.end.line > sel.start.line
+    ? sel.end.line - 1
+    : sel.end.line;
+  const end = endLine + 1;
+
   return start === end ? `#L${start}` : `#L${start}-L${end}`;
 }
 
-async function buildUrl(
+function buildUrl(
   uri: vscode.Uri,
+  git: GitInfo,
   editor: vscode.TextEditor | undefined,
   useSha: boolean
-): Promise<string | null> {
-  if (uri.scheme !== 'file') {
-    vscode.window.showWarningMessage('Only local files are supported.');
-    return null;
-  }
-
-  const git = await getGitInfo(uri.fsPath);
-  if (!git) {
-    vscode.window.showErrorMessage('Not a GitHub repository (or git info unavailable).');
-    return null;
-  }
-
-  const relative = toPosixRelative(uri.fsPath, git.root);
-  const ref = useSha ? git.sha : encodeURIComponent(git.branch);
+): string {
+  // Using git's own prefix avoids wrong relative paths when the workspace is opened through a symlink.
+  const relative = git.prefix + path.basename(uri.fsPath);
+  const ref = useSha ? git.sha : git.branch;
   const lines = getLineFragment(editor);
+  // GitHub renders Markdown by default; line anchors only work on the plain view.
+  const query = lines && MARKDOWN_EXTENSIONS.has(path.extname(uri.fsPath).toLowerCase())
+    ? '?plain=1'
+    : '';
 
-  return `https://github.com/${git.owner}/${git.repo}/blob/${ref}/${relative}${lines}`;
+  return `https://github.com/${git.owner}/${git.repo}/blob/${encodePath(ref)}/${encodePath(relative)}${query}${lines}`;
 }
 
 async function handleCommand(useSha: boolean, uriArg?: vscode.Uri): Promise<void> {
@@ -145,13 +206,28 @@ async function handleCommand(useSha: boolean, uriArg?: vscode.Uri): Promise<void
     return;
   }
 
-  const url = await buildUrl(uri, editor, useSha);
-  if (!url) return;
+  if (uri.scheme !== 'file') {
+    vscode.window.showWarningMessage('Only local files are supported.');
+    return;
+  }
 
-  await vscode.env.clipboard.writeText(url);
-  vscode.window.showInformationMessage(
-    useSha ? 'GitHub Permalink copied' : 'GitHub branch link copied'
-  );
+  const git = await getGitInfo(uri.fsPath);
+  if (!git) {
+    vscode.window.showErrorMessage('Not a GitHub repository (or git info unavailable).');
+    return;
+  }
+
+  const [problem] = await Promise.all([
+    findLinkProblem(uri.fsPath, git, useSha),
+    vscode.env.clipboard.writeText(buildUrl(uri, git, editor, useSha))
+  ]);
+
+  const copied = useSha ? 'GitHub Permalink copied' : 'GitHub branch link copied';
+  if (problem) {
+    vscode.window.showWarningMessage(`${copied}, but it may not work on GitHub: ${problem}.`);
+  } else {
+    vscode.window.showInformationMessage(copied);
+  }
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -165,6 +241,4 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 }
 
-export function deactivate(): void {
-  gitCache.clear();
-}
+export function deactivate(): void {}
