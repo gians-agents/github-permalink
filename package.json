@@ -4,6 +4,10 @@
   "description": "Copy GitHub permalink (SHA) or current branch link from editor and Explorer. No authentication required.",
   "version": "1.0.0",
   "publisher": "giansdev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gians-agents/github-permalink"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
