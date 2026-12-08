@@ -1,0 +1,67 @@
+{
+  "name": "github-permalink",
+  "displayName": "GitHub Permalink",
+  "description": "Copy GitHub permalink (SHA) or current branch link from editor and Explorer. No authentication required.",
+  "version": "1.0.0",
+  "publisher": "giansdev",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other", "SCM Providers"],
+  "activationEvents": [
+    "onCommand:githubPermalink.copyPermalink",
+    "onCommand:githubPermalink.copyBranchLink"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "githubPermalink.copyPermalink",
+        "title": "Copy GitHub Permalink",
+        "icon": "$(link)"
+      },
+      {
+        "command": "githubPermalink.copyBranchLink",
+        "title": "Copy GitHub Branch Link",
+        "icon": "$(git-branch)"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "githubPermalink.copyPermalink",
+          "group": "9_cutcopypaste@40",
+          "when": "editorTextFocus && resourceScheme == file"
+        },
+        {
+          "command": "githubPermalink.copyBranchLink",
+          "group": "9_cutcopypaste@41",
+          "when": "editorTextFocus && resourceScheme == file"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "githubPermalink.copyPermalink",
+          "group": "navigation@50",
+          "when": "resourceScheme == file && explorerResourceIsFolder == false"
+        },
+        {
+          "command": "githubPermalink.copyBranchLink",
+          "group": "navigation@51",
+          "when": "resourceScheme == file && explorerResourceIsFolder == false"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.3"
+  },
+  "dependencies": {}
+}
