@@ -11,6 +11,7 @@ interface GitInfo {
   sha: string;
   branch: string;
   prefix: string;
+  sshRemote: boolean;
 }
 
 const MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown', '.mdown', '.mkd', '.mdx']);
@@ -86,7 +87,8 @@ async function getGitInfo(filePath: string): Promise<GitInfo | null> {
     ...parsed,
     sha,
     branch: branch && branch !== 'HEAD' ? branch : sha,
-    prefix
+    prefix,
+    sshRemote: !/^https?:\/\//i.test(remoteUrl.trim())
   };
 }
 
@@ -109,15 +111,26 @@ async function checkLocalRefs(dir: string, name: string, git: GitInfo, useSha: b
   return null;
 }
 
-// Asks origin for its current branch tips (no fetch, local refs untouched). Returns null if origin can't be reached.
-async function listRemoteHeads(dir: string): Promise<Map<string, string> | null> {
-  let output: string;
+async function lsRemoteHeads(dir: string, remote: string): Promise<string | null> {
   try {
-    output = await execGit(dir, ['ls-remote', '--heads', 'origin'], { timeout: 8000 });
+    return await execGit(dir, ['ls-remote', '--heads', remote], { timeout: 8000 });
   } catch (err) {
-    log?.warn(`git ls-remote origin failed in ${dir}: ${describeGitError(err)}`);
+    log?.warn(`git ls-remote ${remote} failed in ${dir}: ${describeGitError(err)}`);
     return null;
   }
+}
+
+// Asks origin for its current branch tips (no fetch, local refs untouched). Returns null if origin can't be reached.
+async function listRemoteHeads(dir: string, git: GitInfo): Promise<Map<string, string> | null> {
+  let output = await lsRemoteHeads(dir, 'origin');
+  // Editors often can't use SSH keys (no ssh-agent in their environment, or a passphrase with no way to ask for it);
+  // over HTTPS public repos need no credentials and private ones can still use git's credential helper.
+  if (output === null && git.sshRemote) {
+    const httpsUrl = `https://github.com/${git.owner}/${git.repo}.git`;
+    output = await lsRemoteHeads(dir, httpsUrl);
+    if (output !== null) log?.info(`verified via ${httpsUrl} instead of the SSH remote`);
+  }
+  if (output === null) return null;
 
   const heads = new Map<string, string>();
   for (const line of output.split('\n')) {
@@ -170,7 +183,7 @@ async function findLinkProblem(filePath: string, git: GitInfo, useSha: boolean):
   }
 
   const verifyRemote = vscode.workspace.getConfiguration('githubPermalink').get<boolean>('verifyRemote', false);
-  const heads = verifyRemote ? await listRemoteHeads(dir) : null;
+  const heads = verifyRemote ? await listRemoteHeads(dir, git) : null;
   const remoteProblem = heads ? await checkRemote(dir, name, git, useSha, heads) : undefined;
   const problem = remoteProblem !== undefined ? remoteProblem : await checkLocalRefs(dir, name, git, useSha);
   if (problem) return problem;
