@@ -2,8 +2,9 @@
   "name": "github-permalink",
   "displayName": "GitHub Permalink",
   "description": "Copy GitHub permalink (SHA) or current branch link from editor and Explorer. No authentication required.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "publisher": "giansdev",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/gians-agents/github-permalink"
@@ -11,7 +12,10 @@
   "engines": {
     "vscode": "^1.85.0"
   },
-  "categories": ["Other", "SCM Providers"],
+  "categories": [
+    "Other",
+    "SCM Providers"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "configuration": {
@@ -71,7 +75,7 @@
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "4.1.1",
     "typescript": "^5.3.3"
-  },
-  "dependencies": {}
+  }
 }

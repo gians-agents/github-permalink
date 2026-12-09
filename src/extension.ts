@@ -15,25 +15,41 @@ interface GitInfo {
 
 const MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown', '.mdown', '.mkd', '.mdx']);
 
+let log: vscode.LogOutputChannel | undefined;
+
+async function execGit(
+  cwd: string,
+  args: string[],
+  options: { input?: string; timeout?: number } = {}
+): Promise<string> {
+  const promise = execFileAsync('git', args, {
+    cwd,
+    timeout: options.timeout ?? 4000,
+    maxBuffer: 4 * 1024 * 1024,
+    windowsHide: true,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+  });
+  if (options.input !== undefined) promise.child.stdin?.end(options.input);
+  const { stdout } = await promise;
+  return stdout.trim();
+}
+
 async function runGit(
   cwd: string,
   args: string[],
   options: { input?: string; timeout?: number } = {}
 ): Promise<string> {
   try {
-    const promise = execFileAsync('git', args, {
-      cwd,
-      timeout: options.timeout ?? 4000,
-      maxBuffer: 4 * 1024 * 1024,
-      windowsHide: true,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
-    });
-    if (options.input !== undefined) promise.child.stdin?.end(options.input);
-    const { stdout } = await promise;
-    return stdout.trim();
+    return await execGit(cwd, args, options);
   } catch {
     return '';
   }
+}
+
+function describeGitError(err: unknown): string {
+  const e = err as { killed?: boolean; stderr?: string; message?: string };
+  if (e.killed) return 'timed out (git may be waiting for credentials or SSH confirmation)';
+  return (e.stderr || e.message || String(err)).trim().replace(/:\/\/[^/@\s]+@/g, '://***@');
 }
 
 function parseGitHubRemote(url: string): { owner: string; repo: string } | null {
@@ -93,18 +109,32 @@ async function checkLocalRefs(dir: string, name: string, git: GitInfo, useSha: b
   return null;
 }
 
-// Asks origin for its current branch tips (no fetch, local refs untouched).
-// Returns undefined when the answer can't be determined, e.g. network failure or tips not fetched locally.
-async function checkRemote(dir: string, name: string, git: GitInfo, useSha: boolean): Promise<string | null | undefined> {
-  const output = await runGit(dir, ['ls-remote', '--heads', 'origin'], { timeout: 8000 });
-  if (!output) return undefined;
+// Asks origin for its current branch tips (no fetch, local refs untouched). Returns null if origin can't be reached.
+async function listRemoteHeads(dir: string): Promise<Map<string, string> | null> {
+  let output: string;
+  try {
+    output = await execGit(dir, ['ls-remote', '--heads', 'origin'], { timeout: 8000 });
+  } catch (err) {
+    log?.warn(`git ls-remote origin failed in ${dir}: ${describeGitError(err)}`);
+    return null;
+  }
 
   const heads = new Map<string, string>();
   for (const line of output.split('\n')) {
     const [sha, ref] = line.split('\t');
     if (sha && ref?.startsWith('refs/heads/')) heads.set(ref.slice('refs/heads/'.length), sha);
   }
+  return heads;
+}
 
+// Returns undefined when the answer can't be determined, e.g. tips not fetched locally.
+async function checkRemote(
+  dir: string,
+  name: string,
+  git: GitInfo,
+  useSha: boolean,
+  heads: Map<string, string>
+): Promise<string | null | undefined> {
   if (!useSha) {
     const tip = heads.get(git.branch);
     if (!tip) return `branch "${git.branch}" does not exist on origin`;
@@ -140,12 +170,18 @@ async function findLinkProblem(filePath: string, git: GitInfo, useSha: boolean):
   }
 
   const verifyRemote = vscode.workspace.getConfiguration('githubPermalink').get<boolean>('verifyRemote', false);
-  const remoteProblem = verifyRemote ? await checkRemote(dir, name, git, useSha) : undefined;
+  const heads = verifyRemote ? await listRemoteHeads(dir) : null;
+  const remoteProblem = heads ? await checkRemote(dir, name, git, useSha, heads) : undefined;
   const problem = remoteProblem !== undefined ? remoteProblem : await checkLocalRefs(dir, name, git, useSha);
   if (problem) return problem;
 
   if (await runGit(dir, ['status', '--porcelain', '--', name])) {
     return 'the file has uncommitted changes, so line numbers may not match';
+  }
+
+  // Local remote-tracking refs survive branch deletions on origin until a pruning fetch, so they can't confirm the link.
+  if (verifyRemote && !heads) {
+    return 'could not reach origin to verify it, and local refs may be outdated (see the "GitHub Permalink" output)';
   }
 
   return null;
@@ -231,7 +267,9 @@ async function handleCommand(useSha: boolean, uriArg?: vscode.Uri): Promise<void
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  log = vscode.window.createOutputChannel('GitHub Permalink', { log: true });
   context.subscriptions.push(
+    log,
     vscode.commands.registerCommand('githubPermalink.copyPermalink', (uri?: vscode.Uri) =>
       handleCommand(true, uri)
     ),
